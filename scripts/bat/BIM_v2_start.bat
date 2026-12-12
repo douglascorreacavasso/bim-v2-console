@@ -1,174 +1,63 @@
 @echo off
-REM ============================================================
-REM  BIM v2  ::  Start everything (Podman + Ollama + Open WebUI)
-REM  - Validates each dependency before using it
-REM  - Waits for Ollama to be ready before launching Open WebUI
-REM ============================================================
-
-setlocal EnableExtensions EnableDelayedExpansion
-chcp 65001 >nul
+setlocal EnableExtensions
 title BIM v2 - Console
-cd /d %~dp0
-
-color 0B
-echo.
-echo  ============================================================
-echo   BIM v2  ::  bringing the JARVIS up ...
-echo  ============================================================
-echo.
-
-set ERR=0
-
-REM ---------- Locate executables ----------
-echo [1/6] Locating dependencies...
-where podman >nul 2>&1
+cd /d "%~dp0"
+where podman >nul 2>&1 || goto :missing
+where ollama >nul 2>&1 || goto :missing
+podman machine inspect bim-vm >nul 2>&1 || goto :missing
+podman machine inspect bim-vm --format "{{.State}}" | findstr /I /X "running" >nul
 if errorlevel 1 (
-    echo [X] podman NOT FOUND. Run BIM_v2_install.bat first.
-    set ERR=1
-    goto :err
+    podman machine start bim-vm || goto :err
 )
-echo       podman OK
-
-where ollama >nul 2>&1
+call :health_ollama
 if errorlevel 1 (
-    echo [X] ollama NOT FOUND. Run BIM_v2_install.bat first.
-    set ERR=1
-    goto :err
+    set "OLLAMA_HOST=127.0.0.1:11434"
+    start "BIM Ollama" /min ollama serve
 )
-echo       ollama OK
-
-REM ---------- Start Podman machine ----------
-echo.
-echo [2/6] Starting Podman machine...
-podman machine list 2>nul | findstr /C:"Currently running" >nul
+for /L %%I in (1,1,30) do (
+    call :health_ollama
+    if not errorlevel 1 goto :ollama_ready
+    timeout /t 2 /nobreak >nul
+)
+echo [X] Ollama did not respond.
+goto :err
+:ollama_ready
+echo [OK] Ollama responded. Existing models are preserved.
+echo Download additional models separately with BIM_pull_models.bat.
+podman --connection bim-vm container exists open-webui
+if errorlevel 2 goto :err
 if errorlevel 1 (
-    podman machine start bim-vm
-    if errorlevel 1 (
-        echo [X] Failed to start Podman machine.
-        set ERR=1
-        goto :err
-    )
+    podman --connection bim-vm run -d --name open-webui ^
+      -p 127.0.0.1:3000:8080 ^
+      -e OLLAMA_BASE_URL=http://host.containers.internal:11434 ^
+      -v open-webui-data:/app/backend/data ^
+      --restart unless-stopped ^
+      ghcr.io/open-webui/open-webui:main || goto :err
 ) else (
-    echo       Podman machine already running.
+    podman --connection bim-vm start open-webui || goto :err
 )
-
-REM ---------- Start Ollama ----------
-echo.
-echo [3/6] Starting Ollama server...
-tasklist /FI "IMAGENAME eq ollama.exe" 2>nul | findstr /I "ollama.exe" >nul
-if errorlevel 1 (
-    echo       launching ollama in background...
-    if not exist "%USERPROFILE%\.ollama" mkdir "%USERPROFILE%\.ollama"
-    start "ollama" /min cmd /c "set OLLAMA_HOST=127.0.0.1:11434 && ollama serve"
-) else (
-    echo       Ollama already running.
+for /L %%I in (1,1,45) do (
+    call :health_webui
+    if not errorlevel 1 goto :webui_ready
+    timeout /t 2 /nobreak >nul
 )
-
-REM ---------- Wait for Ollama to answer on :11434 ----------
-echo.
-echo [4/6] Waiting for Ollama (http://127.0.0.1:11434)...
-set TRIES=0
-:wait_ollama
-set /a TRIES+=1
-if !TRIES! GTR 60 (
-    echo [X] Ollama did not respond after 60s.
-    echo     Try: ollama serve  (in a separate terminal)
-    set ERR=1
-    goto :err
-)
-powershell -NoProfile -Command ^
-    "try { (Invoke-WebRequest -Uri 'http://127.0.0.1:11434/' -UseBasicParsing -TimeoutSec 2).StatusCode } catch { 0 }" >temp_ollama.txt 2>nul
-set /p HEALTH=<temp_ollama.txt
-del temp_ollama.txt 2>nul
-if not "%HEALTH%"=="200" (
-    if !TRIES! EQU 1 echo       waiting...
-    timeout /t 1 >nul
-    goto :wait_ollama
-)
-echo       Ollama is up.
-
-REM ---------- Pull required models ----------
-echo.
-echo [5/6] Pulling required models (this can take a while)...
-call "%~dp0BIM_pull_models.bat"
-if errorlevel 1 (
-    echo [X] Model pull failed.
-    set ERR=1
-    goto :err
-)
-
-REM ---------- Start Open WebUI ----------
-echo.
-echo [6/6] Starting Open WebUI in Podman...
-podman container exists open-webui >nul 2>&1
-if not errorlevel 1 (
-    echo       open-webui container exists. Removing old instance...
-    podman rm -f open-webui >nul 2>&1
-)
-
-podman run -d --rm --name open-webui ^
-    --network=host ^
-    -e OLLAMA_BASE_URL=http://127.0.0.1:11434 ^
-    -v open-webui-data:/app/backend/data ^
-    --restart unless-stopped ^
-    ghcr.io/open-webui/open-webui:main
-if errorlevel 1 (
-    echo [!] GPU passthrough failed. Retrying CPU-only...
-    podman run -d --rm --name open-webui ^
-        --network=host ^
-        -e OLLAMA_BASE_URL=http://127.0.0.1:11434 ^
-        -v open-webui-data:/app/backend/data ^
-        --restart unless-stopped ^
-        ghcr.io/open-webui/open-webui:main
-    if errorlevel 1 (
-        echo [X] Failed to start Open WebUI container.
-        set ERR=1
-        goto :err
-    )
-)
-
-REM ---------- Wait for Open WebUI to answer on :3000 ----------
-echo.
-echo       waiting for Open WebUI on http://localhost:3000 ...
-set TRIES=0
-:wait_webui
-set /a TRIES+=1
-if !TRIES! GTR 60 (
-    echo [!] Open WebUI did not respond after 60s. Check with: podman logs open-webui
-    goto :open_browser
-)
-powershell -NoProfile -Command ^
-    "try { (Invoke-WebRequest -Uri 'http://localhost:3000/' -UseBasicParsing -TimeoutSec 2).StatusCode } catch { 0 }" >temp_webui.txt 2>nul
-set /p WHEALTH=<temp_webui.txt
-del temp_webui.txt 2>nul
-if not "%WHEALTH%"=="200" (
-    timeout /t 1 >nul
-    goto :wait_webui
-)
-
-:open_browser
-echo.
-echo  ============================================================
-echo   BIM v2 is online.
-echo   Open WebUI: http://localhost:3000
-echo   Ollama:    http://127.0.0.1:11434
-echo  ============================================================
-echo.
-start "" "http://localhost:3000"
-echo   This window will close in 15s. Use BIM_v2_stop.bat to shut down.
-timeout /t 15 >nul
+echo [X] Open WebUI did not respond on localhost:3000.
+echo Existing containers were not removed. Inspect: podman --connection bim-vm logs open-webui
+goto :err
+:webui_ready
+echo [OK] WebUI HTTP endpoint responded. Verify model connection in settings.
+echo Ollama connectivity FROM the VM is not yet verified.
+start "" "http://127.0.0.1:3000"
 exit /b 0
-
+:health_ollama
+powershell -NoProfile -Command "try { $r=Invoke-WebRequest -Uri 'http://127.0.0.1:11434/api/tags' -UseBasicParsing -TimeoutSec 2; if($r.StatusCode -eq 200){exit 0} } catch {}; exit 1" >nul 2>&1
+exit /b %errorlevel%
+:health_webui
+powershell -NoProfile -Command "try { $r=Invoke-WebRequest -Uri 'http://127.0.0.1:3000/health' -UseBasicParsing -TimeoutSec 2; if($r.StatusCode -eq 200){exit 0} } catch {}; exit 1" >nul 2>&1
+exit /b %errorlevel%
+:missing
+echo [X] Missing dependency or bim-vm. Run install.bat from the complete package.
 :err
-echo.
-echo  ============================================================
-echo   [X] BIM v2 failed to start. Code: !ERR!
-echo  ============================================================
-echo   Common fixes:
-echo     1. Run BIM_v2_install.bat as Administrator first.
-echo     2. Check Windows Firewall isn't blocking port 11434 or 3000.
-echo     3. If Podman keeps failing, open Podman Desktop once and accept
-echo        the WSL2 / Hyper-V prompt, then re-run this script.
-echo.
+echo [X] Startup failed. No existing container was deleted.
 pause
-exit /b !ERR!
+exit /b 1
